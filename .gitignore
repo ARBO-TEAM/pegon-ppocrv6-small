@@ -1,0 +1,23 @@
+# Model binaries and training checkpoints (hosted on Hugging Face Hub)
+*.pdparams
+*.pdiparams
+*.pdopt
+*.states
+*.onnx
+output/
+inference/
+pretrain_models/
+train_data/
+.hf_stage/
+
+# Downloaded font binaries
+fonts/*.ttf
+fonts/*.otf
+
+# Python and OS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db
