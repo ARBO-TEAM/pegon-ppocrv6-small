@@ -4,11 +4,13 @@
 *.pdopt
 *.states
 *.onnx
+*.gguf
 output/
 inference/
 pretrain_models/
 train_data/
 .hf_stage/
+paddleocr_vl_pegon_gguf/
 
 # Downloaded font binaries
 fonts/*.ttf
