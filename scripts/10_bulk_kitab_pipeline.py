@@ -62,6 +62,11 @@ class PipelineConfig:
     ocr_port: int
     gandul_port: int
     ngl: int
+    ocr_ngl: int
+    gandul_ngl: int
+    ocr_device: str | None
+    gandul_device: str | None
+    no_mmproj_offload: bool
     ocr_slots: int
     gandul_slots: int
     max_ocr_tokens: int
@@ -174,8 +179,10 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
     if args.ocr_port == args.gandul_port:
         raise ValueError(f"--ocr-port and --gandul-port must differ, both are {args.ocr_port}")
 
-    if args.ngl < 0:
-        raise ValueError(f"--ngl must be >= 0, got {args.ngl}")
+    ocr_ngl = args.ngl if args.ocr_ngl is None else args.ocr_ngl
+    gandul_ngl = args.ngl if args.gandul_ngl is None else args.gandul_ngl
+    if args.ngl < 0 or ocr_ngl < 0 or gandul_ngl < 0:
+        raise ValueError(f"ngl values must be >= 0, got {args.ngl}/{ocr_ngl}/{gandul_ngl}")
     if args.ocr_slots <= 0:
         raise ValueError(f"--ocr-slots must be > 0, got {args.ocr_slots}")
     if args.gandul_slots <= 0:
@@ -198,6 +205,11 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
         ocr_port=args.ocr_port,
         gandul_port=args.gandul_port,
         ngl=args.ngl,
+        ocr_ngl=ocr_ngl,
+        gandul_ngl=gandul_ngl,
+        ocr_device=args.ocr_device,
+        gandul_device=args.gandul_device,
+        no_mmproj_offload=args.no_mmproj_offload,
         ocr_slots=args.ocr_slots,
         gandul_slots=args.gandul_slots,
         max_ocr_tokens=args.max_ocr_tokens,
@@ -210,54 +222,53 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
 
 def build_server_specs(config: PipelineConfig) -> tuple[ServerSpec, ServerSpec]:
     env = build_env_with_lib_dir(config.server_bin)
-    ocr_spec = ServerSpec(
-        name="ocr",
-        port=config.ocr_port,
-        cmd=(
-            str(config.server_bin),
-            "-m",
-            str(config.ocr_gguf),
-            "--mmproj",
-            str(config.ocr_mmproj),
-            "--port",
-            str(config.ocr_port),
-            "--host",
-            "127.0.0.1",
-            "-ngl",
-            str(config.ngl),
-            "-c",
-            "4096",
-            "-np",
-            str(config.ocr_slots),
-            "--jinja",
-            "--log-disable",
-        ),
-        env=env,
-    )
-    gandul_spec = ServerSpec(
-        name="gandul",
-        port=config.gandul_port,
-        cmd=(
-            str(config.server_bin),
-            "-m",
-            str(config.gemma_gguf),
-            "--port",
-            str(config.gandul_port),
-            "--host",
-            "127.0.0.1",
-            "-ngl",
-            str(config.ngl),
-            "-c",
-            "4096",
-            "-np",
-            str(config.gandul_slots),
-            "--jinja",
-            "--reasoning-budget",
-            "0",
-            "--log-disable",
-        ),
-        env=env,
-    )
+    ocr_cmd: list[str] = [
+        str(config.server_bin),
+        "-m",
+        str(config.ocr_gguf),
+        "--mmproj",
+        str(config.ocr_mmproj),
+        "--port",
+        str(config.ocr_port),
+        "--host",
+        "127.0.0.1",
+        "-ngl",
+        str(config.ocr_ngl),
+        "-c",
+        "4096",
+        "-np",
+        str(config.ocr_slots),
+        "--jinja",
+        "--log-disable",
+    ]
+    if config.ocr_device:
+        ocr_cmd.extend(["--device", config.ocr_device])
+    if config.no_mmproj_offload:
+        ocr_cmd.append("--no-mmproj-offload")
+    ocr_spec = ServerSpec(name="ocr", port=config.ocr_port, cmd=tuple(ocr_cmd), env=env)
+
+    gandul_cmd: list[str] = [
+        str(config.server_bin),
+        "-m",
+        str(config.gemma_gguf),
+        "--port",
+        str(config.gandul_port),
+        "--host",
+        "127.0.0.1",
+        "-ngl",
+        str(config.gandul_ngl),
+        "-c",
+        "4096",
+        "-np",
+        str(config.gandul_slots),
+        "--jinja",
+        "--reasoning-budget",
+        "0",
+        "--log-disable",
+    ]
+    if config.gandul_device:
+        gandul_cmd.extend(["--device", config.gandul_device])
+    gandul_spec = ServerSpec(name="gandul", port=config.gandul_port, cmd=tuple(gandul_cmd), env=env)
     return ocr_spec, gandul_spec
 
 
@@ -637,8 +648,13 @@ def parse_args() -> argparse.Namespace:
         "--ngl",
         type=int,
         default=99,
-        help="GPU offload layers for llama-server (set 0 for CPU-only).",
+        help="Default GPU offload layers for both servers (set 0 for CPU-only).",
     )
+    parser.add_argument("--ocr-ngl", type=int, default=None, help="Override GPU layers for OCR server.")
+    parser.add_argument("--gandul-ngl", type=int, default=None, help="Override GPU layers for Gandul server.")
+    parser.add_argument("--ocr-device", type=str, default=None, help="llama-server --device for OCR (e.g. none, Vulkan1).")
+    parser.add_argument("--gandul-device", type=str, default=None, help="llama-server --device for Gandul (e.g. Vulkan1).")
+    parser.add_argument("--no-mmproj-offload", action="store_true", help="Keep OCR mmproj vision encoder on CPU.")
     parser.add_argument("--ocr-slots", type=int, default=2, help="Concurrent slots for OCR server.")
     parser.add_argument(
         "--gandul-slots",
