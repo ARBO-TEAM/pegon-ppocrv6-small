@@ -221,7 +221,13 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
         dtype=torch.bfloat16,
-    ).to(device)
+    )
+    inner = getattr(model, "model", model)
+    for attr in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
+        if hasattr(inner, attr) and getattr(inner, attr) is not None:
+            setattr(inner, attr, None)
+    model = model.to(device)
+    torch.cuda.empty_cache()
 
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = False
@@ -234,7 +240,7 @@ def main() -> None:
         lora_alpha=args.lora_r * 2,
         lora_dropout=0.05,
         bias="none",
-        target_modules=TARGET_MODULES,
+        target_modules=r".*language_model\.layers\.\d+\.(self_attn|mlp)\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_config)
@@ -282,6 +288,15 @@ def main() -> None:
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
+
+            if (idx + 1) % 200 == 0:
+                dt_now = max(1e-6, time.perf_counter() - epoch_start)
+                vram_now = torch.cuda.max_memory_allocated(device) / 1e9
+                print(
+                    f"[epoch {epoch}/{args.epochs} step {idx + 1}/{num_samples}] "
+                    f"loss={epoch_loss_sum / (idx + 1):.4f} lr={scheduler.get_last_lr()[0]:.2e} "
+                    f"speed={(idx + 1) / dt_now:.2f} samples/s vram={vram_now:.2f} GB"
+                )
 
         avg_loss = epoch_loss_sum / max(1, num_samples)
         elapsed = max(1e-6, time.perf_counter() - epoch_start)

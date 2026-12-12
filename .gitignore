@@ -11,6 +11,8 @@ pretrain_models/
 train_data/
 .hf_stage/
 paddleocr_vl_pegon_gguf/
+gemma4_gandul_gguf/
+docs/example/
 
 # Downloaded font binaries
 fonts/*.ttf

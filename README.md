@@ -4,7 +4,8 @@ Lightweight single-line OCR recognition model for Javanese and Indonesian Pegon 
 
 - **Model 1 (12 MB ONNX, Single-Line Edge/CPU):** [arbo-team/pegon-ppocrv6-small](https://huggingface.co/arbo-team/pegon-ppocrv6-small)
 - **Model 2 (287 MB GGUF Q4_K_M VLM, Slanted Kitab Makna Gandul + Horizontal):** [arbo-team/paddleocr-vl-1.8-pegon-gguf](https://huggingface.co/arbo-team/paddleocr-vl-1.8-pegon-gguf)
-- **Output Contract:** Pegon image -> Unicode Pegon text (not Latin transliteration)
+- **Model 3 (3.2 GB GGUF Q4_K_M LLM, Arabic -> Pesantren Makna Gandul Jawa):** [arbo-team/gemma-4-e2b-makna-gandul-gguf](https://huggingface.co/arbo-team/gemma-4-e2b-makna-gandul-gguf)
+- **Output Contract:** Pegon/Arabic kitab image -> Unicode text -> Pesantren Makna Gandul Jawa
 
 ![Synthetic Kitab-Style Pegon Samples](sample_preview.png)
 
