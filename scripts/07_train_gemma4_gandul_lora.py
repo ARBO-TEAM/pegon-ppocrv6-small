@@ -188,6 +188,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--max-seq-len", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--init-lora", type=Path, default=None)
     parser.add_argument("--merge", action="store_true")
     return parser.parse_args()
 
@@ -235,15 +236,21 @@ def main() -> None:
     gc_enabled = enable_gradient_checkpointing(model)
     print(f"Gradient checkpointing enabled: {gc_enabled}")
 
-    lora_config = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_r * 2,
-        lora_dropout=0.05,
-        bias="none",
-        target_modules=r".*language_model\.layers\.\d+\.(self_attn|mlp)\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
-        task_type="CAUSAL_LM",
-    )
-    model = get_peft_model(model, lora_config)
+    if args.init_lora is not None:
+        if not args.init_lora.is_dir():
+            raise FileNotFoundError(f"--init-lora directory not found: {args.init_lora}")
+        model = PeftModel.from_pretrained(model, str(args.init_lora), is_trainable=True)
+        print(f"Resumed trainable LoRA adapter from {args.init_lora}")
+    else:
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_r * 2,
+            lora_dropout=0.05,
+            bias="none",
+            target_modules=r".*language_model\.layers\.\d+\.(self_attn|mlp)\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
