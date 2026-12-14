@@ -5,6 +5,7 @@
 *.states
 *.onnx
 *.gguf
+*.litertlm
 output/
 inference/
 pretrain_models/
@@ -13,6 +14,7 @@ train_data/
 paddleocr_vl_pegon_gguf/
 paddleocr_vl_base_gguf/
 gemma4_gandul_gguf/
+gemma4_gandul_litert/
 output_bulk/
 docs/example/
 
