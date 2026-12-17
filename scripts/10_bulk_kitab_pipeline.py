@@ -52,7 +52,8 @@ ARABIC_DIACRITIC_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 PAGE_MARKER_RE = re.compile(r"^\s*[-=]{2,}.*?[-=]{2,}\s*$", re.MULTILINE)
 SOFT_WRAP_RE = re.compile(r"(?<![،.؛۔:：؟!\n])\r?\n(?!\s*(?:$))")
 CLAUSE_SPLIT_RE = re.compile(r"[\r\n،.؛۔]+")
-CLAUSE_GANDUL_STRIP_RE = re.compile(r"[:：()\[\]{}﴿﴾«»]+")
+CLAUSE_GANDUL_STRIP_RE = re.compile(r"[:：()\[\]{}﴿﴾«»*]+")
+FOOTNOTE_ATTACHED_RE = re.compile(r"(?<=[\u0621-\u064A\u066E-\u06D3])[٠-٩0-9]+")
 WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -380,7 +381,8 @@ def split_arabic_clauses(ocr_text: str, max_clauses: int) -> list[str]:
     cleaned: list[str] = []
     for part in raw_parts:
         sanitized = CLAUSE_GANDUL_STRIP_RE.sub(" ", part)
-        text = WHITESPACE_RE.sub(" ", sanitized).strip(" \t-–—•·|/;,.،؛۔\"'")
+        sanitized = FOOTNOTE_ATTACHED_RE.sub("", sanitized)
+        text = WHITESPACE_RE.sub(" ", sanitized).strip(" \t-–—•·|/;,.،؛۔*\"'")
         if not text:
             continue
         arabic_count = len(ARABIC_SCRIPT_RE.findall(text))
