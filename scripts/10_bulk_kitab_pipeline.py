@@ -25,6 +25,9 @@ MIN_CLAUSE_CHARS = 18
 
 DEFAULT_SERVER_BIN = Path("/root/ocr-pegon-work/llama.cpp/build_cuda/bin/llama-server")
 FALLBACK_SERVER_BIN = Path("/root/ocr-pegon-work/llama.cpp/build/bin/llama-server")
+DEFAULT_WARAQA_BIN = Path("/root/venv_waraqa/bin/waraqa")
+DEFAULT_TTS_SCRIPT = Path("/mnt/d/kerjaan/sampingan/tts-jawa-pesantren/scripts/kitab_tts.py")
+DEFAULT_TTS_PYTHON = Path("/root/venv_netra/bin/python3")
 
 MODE_MODEL_DEFAULTS: dict[str, tuple[Path, Path]] = {
     "arabic": (
@@ -54,17 +57,22 @@ SOFT_WRAP_RE = re.compile(r"(?<![،.؛۔:：؟!\n])\r?\n(?!\s*(?:$))")
 CLAUSE_SPLIT_RE = re.compile(r"[\r\n،.؛۔]+")
 CLAUSE_GANDUL_STRIP_RE = re.compile(r"[:：()\[\]{}﴿﴾«»*]+")
 FOOTNOTE_ATTACHED_RE = re.compile(r"(?<=[\u0621-\u064A\u066E-\u06D3])[٠-٩0-9]+")
+FOOTNOTE_ISOLATED_RE = re.compile(r"(?:^|(?<=\s))[٠-٩0-9]+(?=\s|$)")
 WHITESPACE_RE = re.compile(r"\s+")
 
 
 @dataclass(frozen=True)
 class PipelineConfig:
     images: tuple[Path, ...]
+    ocr_engine: str
     mode: str
-    ocr_gguf: Path
-    ocr_mmproj: Path
+    ocr_gguf: Path | None
+    ocr_mmproj: Path | None
     gemma_gguf: Path
     server_bin: Path
+    waraqa_bin: Path
+    waraqa_workers: int
+    pages: str | None
     ocr_port: int
     gandul_port: int
     ngl: int
@@ -80,6 +88,12 @@ class PipelineConfig:
     max_clauses: int
     out_jsonl: Path
     out_md: Path
+    tts: bool
+    tts_out_dir: Path
+    tts_script: Path
+    tts_python: Path
+    tts_device: str
+    tts_rate: float
 
 
 @dataclass(frozen=True)
@@ -141,49 +155,68 @@ def resolve_server_bin(requested: Path) -> Path:
     )
 
 
-def discover_images(input_path: Path) -> tuple[Path, ...]:
+def discover_images(input_path: Path, ocr_engine: str = "paddle") -> tuple[Path, ...]:
     if not input_path.exists():
         raise FileNotFoundError(f"Input path not found: {input_path}")
     if input_path.is_file():
-        if input_path.suffix.lower() not in IMAGE_EXTENSIONS:
+        suffix = input_path.suffix.lower()
+        if suffix == ".pdf":
+            if ocr_engine != "waraqa":
+                raise ValueError(
+                    f"PDF input '{input_path}' is not supported with --ocr-engine paddle; "
+                    "use --ocr-engine waraqa for PDFs."
+                )
+            return (input_path,)
+        if suffix not in IMAGE_EXTENSIONS:
             raise ValueError(
                 f"Unsupported image extension '{input_path.suffix}' for {input_path}"
             )
         return (input_path,)
     if input_path.is_dir():
+        allowed_exts = IMAGE_EXTENSIONS | {".pdf"} if ocr_engine == "waraqa" else IMAGE_EXTENSIONS
         found = sorted(
             (
                 p
                 for p in input_path.iterdir()
-                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+                if p.is_file() and p.suffix.lower() in allowed_exts
             ),
             key=lambda p: p.name.lower(),
         )
         if not found:
-            raise ValueError(f"No supported images found in directory: {input_path}")
+            raise ValueError(f"No supported inputs found in directory: {input_path}")
         return tuple(found)
     raise ValueError(f"Input path is neither a file nor a directory: {input_path}")
 
 
 def build_config(args: argparse.Namespace) -> PipelineConfig:
-    default_gguf, default_mmproj = MODE_MODEL_DEFAULTS[args.mode]
-    ocr_gguf = args.ocr_gguf if args.ocr_gguf is not None else default_gguf
-    ocr_mmproj = args.ocr_mmproj if args.ocr_mmproj is not None else default_mmproj
+    ocr_engine = getattr(args, "ocr_engine", "paddle")
     server_bin = resolve_server_bin(args.server_bin)
+    if not args.gemma_gguf.is_file():
+        raise FileNotFoundError(f"Gemma GGUF not found: {args.gemma_gguf}")
 
-    for label, path in (
-        ("OCR GGUF", ocr_gguf),
-        ("OCR mmproj", ocr_mmproj),
-        ("Gemma GGUF", args.gemma_gguf),
-    ):
-        if not path.is_file():
-            raise FileNotFoundError(f"{label} not found: {path}")
+    ocr_gguf: Path | None = args.ocr_gguf
+    ocr_mmproj: Path | None = args.ocr_mmproj
+    if ocr_engine == "paddle":
+        default_gguf, default_mmproj = MODE_MODEL_DEFAULTS[args.mode]
+        ocr_gguf = ocr_gguf if ocr_gguf is not None else default_gguf
+        ocr_mmproj = ocr_mmproj if ocr_mmproj is not None else default_mmproj
+        for label, path in (("OCR GGUF", ocr_gguf), ("OCR mmproj", ocr_mmproj)):
+            if not path.is_file():
+                raise FileNotFoundError(f"{label} not found: {path}")
+        if not (1 <= args.ocr_port <= 65535):
+            raise ValueError(f"--ocr-port must be in 1..65535, got {args.ocr_port}")
+        if args.ocr_port == args.gandul_port:
+            raise ValueError(
+                f"--ocr-port and --gandul-port must differ, both are {args.ocr_port}"
+            )
+    else:
+        if not args.waraqa_bin.is_file():
+            raise FileNotFoundError(f"Waraqa binary not found: {args.waraqa_bin}")
+        if args.waraqa_workers <= 0:
+            raise ValueError(f"--waraqa-workers must be > 0, got {args.waraqa_workers}")
 
-    for name, port in (("--ocr-port", args.ocr_port), ("--gandul-port", args.gandul_port)):
-        if not (1 <= port <= 65535):
-            raise ValueError(f"{name} must be in 1..65535, got {port}")
-    if args.ocr_port == args.gandul_port:
-        raise ValueError(f"--ocr-port and --gandul-port must differ, both are {args.ocr_port}")
+    if not (1 <= args.gandul_port <= 65535):
+        raise ValueError(f"--gandul-port must be in 1..65535, got {args.gandul_port}")
 
     ocr_ngl = args.ngl if args.ocr_ngl is None else args.ocr_ngl
     gandul_ngl = args.ngl if args.gandul_ngl is None else args.gandul_ngl
@@ -200,14 +233,26 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
     if args.max_clauses < 0:
         raise ValueError(f"--max-clauses must be >= 0, got {args.max_clauses}")
 
-    images = discover_images(args.input)
+    if args.tts:
+        if not args.tts_python.is_file():
+            raise FileNotFoundError(f"TTS Python binary not found: {args.tts_python}")
+        if not args.tts_script.is_file():
+            raise FileNotFoundError(f"TTS script not found: {args.tts_script}")
+        if args.tts_rate <= 0:
+            raise ValueError(f"--tts-rate must be > 0, got {args.tts_rate}")
+
+    images = discover_images(args.input, ocr_engine=ocr_engine)
     return PipelineConfig(
         images=images,
+        ocr_engine=ocr_engine,
         mode=args.mode,
         ocr_gguf=ocr_gguf,
         ocr_mmproj=ocr_mmproj,
         gemma_gguf=args.gemma_gguf,
         server_bin=server_bin,
+        waraqa_bin=args.waraqa_bin,
+        waraqa_workers=args.waraqa_workers,
+        pages=args.pages,
         ocr_port=args.ocr_port,
         gandul_port=args.gandul_port,
         ngl=args.ngl,
@@ -223,7 +268,39 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
         max_clauses=args.max_clauses,
         out_jsonl=args.out_jsonl,
         out_md=args.out_md,
+        tts=args.tts,
+        tts_out_dir=args.tts_out_dir,
+        tts_script=args.tts_script,
+        tts_python=args.tts_python,
+        tts_device=args.tts_device,
+        tts_rate=args.tts_rate,
     )
+
+
+def build_gandul_server_spec(config: PipelineConfig) -> ServerSpec:
+    env = build_env_with_lib_dir(config.server_bin)
+    gandul_cmd: list[str] = [
+        str(config.server_bin),
+        "-m",
+        str(config.gemma_gguf),
+        "--port",
+        str(config.gandul_port),
+        "--host",
+        "127.0.0.1",
+        "-ngl",
+        str(config.gandul_ngl),
+        "-c",
+        "4096",
+        "-np",
+        str(config.gandul_slots),
+        "--jinja",
+        "--reasoning-budget",
+        "0",
+        "--log-disable",
+    ]
+    if config.gandul_device:
+        gandul_cmd.extend(["--device", config.gandul_device])
+    return ServerSpec(name="gandul", port=config.gandul_port, cmd=tuple(gandul_cmd), env=env)
 
 
 def build_server_specs(config: PipelineConfig) -> tuple[ServerSpec, ServerSpec]:
@@ -252,30 +329,7 @@ def build_server_specs(config: PipelineConfig) -> tuple[ServerSpec, ServerSpec]:
     if config.no_mmproj_offload:
         ocr_cmd.append("--no-mmproj-offload")
     ocr_spec = ServerSpec(name="ocr", port=config.ocr_port, cmd=tuple(ocr_cmd), env=env)
-
-    gandul_cmd: list[str] = [
-        str(config.server_bin),
-        "-m",
-        str(config.gemma_gguf),
-        "--port",
-        str(config.gandul_port),
-        "--host",
-        "127.0.0.1",
-        "-ngl",
-        str(config.gandul_ngl),
-        "-c",
-        "4096",
-        "-np",
-        str(config.gandul_slots),
-        "--jinja",
-        "--reasoning-budget",
-        "0",
-        "--log-disable",
-    ]
-    if config.gandul_device:
-        gandul_cmd.extend(["--device", config.gandul_device])
-    gandul_spec = ServerSpec(name="gandul", port=config.gandul_port, cmd=tuple(gandul_cmd), env=env)
-    return ocr_spec, gandul_spec
+    return ocr_spec, build_gandul_server_spec(config)
 
 
 def wait_for_health(
@@ -382,6 +436,7 @@ def split_arabic_clauses(ocr_text: str, max_clauses: int) -> list[str]:
     for part in raw_parts:
         sanitized = CLAUSE_GANDUL_STRIP_RE.sub(" ", part)
         sanitized = FOOTNOTE_ATTACHED_RE.sub("", sanitized)
+        sanitized = FOOTNOTE_ISOLATED_RE.sub("", sanitized)
         text = WHITESPACE_RE.sub(" ", sanitized).strip(" \t-–—•·|/;,.،؛۔*\"'")
         if not text:
             continue
@@ -455,13 +510,65 @@ def run_gandul_request(
     return ClauseTranslation(clause=clause, gandul=gandul), time.perf_counter()
 
 
+def run_waraqa_ocr(input_path: Path, config: PipelineConfig) -> list[tuple[str, str, float]]:
+    work_dir = config.out_jsonl.parent / "_waraqa_work" / input_path.stem
+    work_dir.mkdir(parents=True, exist_ok=True)
+    is_pdf = input_path.suffix.lower() == ".pdf"
+
+    cmd: list[str] = [
+        str(config.waraqa_bin),
+        str(input_path),
+        "-o",
+        str(work_dir),
+        "--workers",
+        str(config.waraqa_workers),
+    ]
+    if is_pdf:
+        if config.pages:
+            cmd.extend(["--pages", config.pages])
+    else:
+        cmd.append("--page")
+
+    t0 = time.perf_counter()
+    subprocess.run(cmd, check=True)
+    elapsed = time.perf_counter() - t0
+
+    pages_out: list[tuple[str, str]] = []
+    book_jsonl = work_dir / "book.jsonl"
+    book_txt = work_dir / "book.txt"
+    if book_jsonl.is_file():
+        for idx, raw_line in enumerate(book_jsonl.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            page_num = rec.get("page")
+            page_idx = int(page_num) if page_num is not None else idx
+            label = f"{input_path.stem}_p{page_idx:04d}" if is_pdf else str(input_path)
+            pages_out.append((label, str(rec.get("text") or "").strip()))
+    elif book_txt.is_file():
+        text = book_txt.read_text(encoding="utf-8").strip()
+        label = f"{input_path.stem}_p0001" if is_pdf else str(input_path)
+        pages_out.append((label, text))
+    else:
+        raise FileNotFoundError(
+            f"Waraqa produced neither book.jsonl nor book.txt in {work_dir}"
+        )
+
+    per_page_sec = elapsed / len(pages_out) if pages_out else elapsed
+    return [(label, text, per_page_sec) for label, text in pages_out]
+
+
 def run_bulk_pipeline(config: PipelineConfig) -> tuple[list[ImageResult], BulkSummary]:
-    ocr_spec, gandul_spec = build_server_specs(config)
+    if config.ocr_engine == "paddle":
+        specs: tuple[ServerSpec, ...] = build_server_specs(config)
+    else:
+        specs = (build_gandul_server_spec(config),)
     procs: list[subprocess.Popen[str]] = []
 
     t_startup = time.perf_counter()
     try:
-        for spec in (ocr_spec, gandul_spec):
+        for spec in specs:
             proc = subprocess.Popen(
                 list(spec.cmd),
                 env=spec.env,
@@ -473,52 +580,90 @@ def run_bulk_pipeline(config: PipelineConfig) -> tuple[list[ImageResult], BulkSu
             )
             procs.append(proc)
 
-        for spec, proc in zip((ocr_spec, gandul_spec), procs):
+        for spec, proc in zip(specs, procs):
             wait_for_health(spec, proc)
         startup_sec = time.perf_counter() - t_startup
-        print(f"Servers ready in {startup_sec:.2f}s (ocr:{config.ocr_port}, gandul:{config.gandul_port})")
+        if config.ocr_engine == "paddle":
+            print(f"Servers ready in {startup_sec:.2f}s (ocr:{config.ocr_port}, gandul:{config.gandul_port})")
+        else:
+            print(f"Gandul server ready in {startup_sec:.2f}s (gandul:{config.gandul_port}, ocr:waraqa)")
 
         t_bulk = time.perf_counter()
         pending_stage2: list[
-            tuple[int, Path, str, float, list[str], float, list[Future[tuple[ClauseTranslation, float]]]]
+            tuple[int, str, str, float, list[str], float, list[Future[tuple[ClauseTranslation, float]]]]
         ] = []
 
-        with (
-            ThreadPoolExecutor(max_workers=config.ocr_slots) as ocr_pool,
-            ThreadPoolExecutor(max_workers=config.gandul_slots) as gandul_pool,
-        ):
-            ocr_future_map: dict[Future[tuple[str, float]], tuple[int, Path]] = {
-                ocr_pool.submit(
-                    run_ocr_request,
-                    image_path,
-                    config.ocr_port,
-                    config.max_ocr_tokens,
-                ): (idx, image_path)
-                for idx, image_path in enumerate(config.images)
-            }
+        with ThreadPoolExecutor(max_workers=config.gandul_slots) as gandul_pool:
+            if config.ocr_engine == "paddle":
+                with ThreadPoolExecutor(max_workers=config.ocr_slots) as ocr_pool:
+                    ocr_future_map: dict[Future[tuple[str, float]], tuple[int, Path]] = {
+                        ocr_pool.submit(
+                            run_ocr_request,
+                            image_path,
+                            config.ocr_port,
+                            config.max_ocr_tokens,
+                        ): (idx, image_path)
+                        for idx, image_path in enumerate(config.images)
+                    }
 
-            for ocr_future in as_completed(ocr_future_map):
-                idx, image_path = ocr_future_map[ocr_future]
-                ocr_text, ocr_sec = ocr_future.result()
-                clauses = split_arabic_clauses(ocr_text, config.max_clauses)
-                t_gandul_start = time.perf_counter()
-                clause_futures = [
-                    gandul_pool.submit(
-                        run_gandul_request,
-                        clause,
-                        config.gandul_port,
-                        config.max_gandul_tokens,
-                    )
-                    for clause in clauses
-                ]
-                pending_stage2.append(
-                    (idx, image_path, ocr_text, ocr_sec, clauses, t_gandul_start, clause_futures)
-                )
+                    for ocr_future in as_completed(ocr_future_map):
+                        idx, image_path = ocr_future_map[ocr_future]
+                        ocr_text, ocr_sec = ocr_future.result()
+                        clauses = split_arabic_clauses(ocr_text, config.max_clauses)
+                        t_gandul_start = time.perf_counter()
+                        clause_futures = [
+                            gandul_pool.submit(
+                                run_gandul_request,
+                                clause,
+                                config.gandul_port,
+                                config.max_gandul_tokens,
+                            )
+                            for clause in clauses
+                        ]
+                        pending_stage2.append(
+                            (
+                                idx,
+                                str(image_path),
+                                ocr_text,
+                                ocr_sec,
+                                clauses,
+                                t_gandul_start,
+                                clause_futures,
+                            )
+                        )
+            else:
+                page_idx = 0
+                for input_path in config.images:
+                    for page_label, ocr_text, ocr_sec in run_waraqa_ocr(input_path, config):
+                        clauses = split_arabic_clauses(ocr_text, config.max_clauses)
+                        t_gandul_start = time.perf_counter()
+                        clause_futures = [
+                            gandul_pool.submit(
+                                run_gandul_request,
+                                clause,
+                                config.gandul_port,
+                                config.max_gandul_tokens,
+                            )
+                            for clause in clauses
+                        ]
+                        pending_stage2.append(
+                            (
+                                page_idx,
+                                page_label,
+                                ocr_text,
+                                ocr_sec,
+                                clauses,
+                                t_gandul_start,
+                                clause_futures,
+                            )
+                        )
+                        page_idx += 1
 
+            total_pages = len(pending_stage2)
             results_by_index: dict[int, ImageResult] = {}
             for (
                 idx,
-                image_path,
+                image_label,
                 ocr_text,
                 ocr_sec,
                 clauses,
@@ -537,7 +682,7 @@ def run_bulk_pipeline(config: PipelineConfig) -> tuple[list[ImageResult], BulkSu
                 total_sec = ocr_sec + gandul_sec
                 gandul_text = "\n".join(t.gandul for t in translations if t.gandul)
                 result = ImageResult(
-                    image=str(image_path),
+                    image=image_label,
                     mode=config.mode,
                     ocr_text=ocr_text,
                     clauses=clauses,
@@ -549,13 +694,13 @@ def run_bulk_pipeline(config: PipelineConfig) -> tuple[list[ImageResult], BulkSu
                 )
                 results_by_index[idx] = result
                 print(
-                    f"[{idx + 1}/{len(config.images)}] {image_path.name} | "
+                    f"[{idx + 1}/{total_pages}] {Path(image_label).name} | "
                     f"clauses={len(clauses)} | ocr={result.ocr_sec:.2f}s | "
                     f"gandul={result.gandul_sec:.2f}s | total={result.total_sec:.2f}s"
                 )
 
         wall_sec = time.perf_counter() - t_bulk
-        ordered_results = [results_by_index[i] for i in range(len(config.images))]
+        ordered_results = [results_by_index[i] for i in range(total_pages)]
         count = len(ordered_results)
         avg_sec = wall_sec / count if count else 0.0
         images_per_min = (count / wall_sec) * 60.0 if wall_sec > 0 else 0.0
@@ -625,15 +770,39 @@ def write_markdown(results: list[ImageResult], summary: BulkSummary, out_path: P
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Fast 2-stage bulk Kitab OCR (PaddleOCR-VL GGUF) -> "
-            "Pesantren Makna Gandul (Gemma 4 GGUF) pipeline via persistent llama-server daemons."
+            "Unified 3-stage bulk Kitab OCR (PaddleOCR-VL GGUF or Waraqa ONNX) -> "
+            "Pesantren Makna Gandul (Gemma 4 GGUF) -> Optional Dual-TTS pipeline."
         )
     )
     parser.add_argument(
         "--input",
         type=Path,
         required=True,
-        help="Single image file or directory of .jpg/.jpeg/.png/.webp images.",
+        help="Single image/PDF file or directory of .jpg/.jpeg/.png/.webp (and .pdf with --ocr-engine waraqa).",
+    )
+    parser.add_argument(
+        "--ocr-engine",
+        choices=["paddle", "waraqa"],
+        default="paddle",
+        help="Stage 1 OCR engine: 'paddle' (PaddleOCR-VL GGUF) or 'waraqa' (CPU ONNX, supports PDFs).",
+    )
+    parser.add_argument(
+        "--waraqa-bin",
+        type=Path,
+        default=DEFAULT_WARAQA_BIN,
+        help=f"Path to waraqa binary (default: {DEFAULT_WARAQA_BIN}).",
+    )
+    parser.add_argument(
+        "--waraqa-workers",
+        type=int,
+        default=4,
+        help="Parallel CPU workers for waraqa.",
+    )
+    parser.add_argument(
+        "--pages",
+        type=str,
+        default=None,
+        help="Optional PDF page range for waraqa (e.g. '1-5,10').",
     )
     parser.add_argument(
         "--mode",
@@ -699,7 +868,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-gandul-tokens",
         type=int,
-        default=180,
+        default=320,
         help="Max tokens generated per Makna Gandul clause.",
     )
     parser.add_argument(
@@ -720,7 +889,60 @@ def parse_args() -> argparse.Namespace:
         default=Path("output_bulk/results.md"),
         help="Output Markdown report path.",
     )
+    parser.add_argument(
+        "--tts",
+        action="store_true",
+        help="Enable Stage 3 Dual-TTS synthesis after llama-server daemons exit.",
+    )
+    parser.add_argument(
+        "--tts-out-dir",
+        type=Path,
+        default=Path("output_bulk/tts_wavs"),
+        help="Output directory for Stage 3 TTS WAV files.",
+    )
+    parser.add_argument(
+        "--tts-script",
+        type=Path,
+        default=DEFAULT_TTS_SCRIPT,
+        help=f"Path to kitab_tts.py script (default: {DEFAULT_TTS_SCRIPT}).",
+    )
+    parser.add_argument(
+        "--tts-python",
+        type=Path,
+        default=DEFAULT_TTS_PYTHON,
+        help=f"Python interpreter for Stage 3 TTS (default: {DEFAULT_TTS_PYTHON}).",
+    )
+    parser.add_argument(
+        "--tts-device",
+        type=str,
+        default="auto",
+        help="Device passed to kitab_tts.py (--device).",
+    )
+    parser.add_argument(
+        "--tts-rate",
+        type=float,
+        default=0.92,
+        help="Speaking rate passed to kitab_tts.py (--speaking-rate).",
+    )
     return parser.parse_args()
+
+
+def run_tts_stage(config: PipelineConfig) -> float:
+    t0 = time.perf_counter()
+    cmd = [
+        str(config.tts_python),
+        str(config.tts_script),
+        "--input-jsonl",
+        str(config.out_jsonl),
+        "--out-dir",
+        str(config.tts_out_dir),
+        "--device",
+        config.tts_device,
+        "--speaking-rate",
+        str(config.tts_rate),
+    ]
+    subprocess.run(cmd, check=True)
+    return time.perf_counter() - t0
 
 
 def main() -> None:
@@ -736,6 +958,9 @@ def main() -> None:
     )
     print(f"JSONL: {config.out_jsonl}")
     print(f"Markdown: {config.out_md}")
+    if config.tts:
+        tts_sec = run_tts_stage(config)
+        print(f"TTS done in {tts_sec:.2f}s -> {config.tts_out_dir}")
 
 
 if __name__ == "__main__":
