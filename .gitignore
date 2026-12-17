@@ -17,6 +17,7 @@ gemma4_gandul_gguf/
 gemma4_gandul_litert/
 output_bulk/
 docs/example/
+data/kitab_pdfs/
 
 # Downloaded font binaries
 fonts/*.ttf

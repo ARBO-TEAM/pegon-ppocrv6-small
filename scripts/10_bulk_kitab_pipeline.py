@@ -21,7 +21,7 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 MAX_IMAGE_LONG_SIDE = 1280
 HEALTH_TIMEOUT_SEC = 120.0
 HTTP_TIMEOUT_SEC = 300.0
-MIN_CLAUSE_CHARS = 10
+MIN_CLAUSE_CHARS = 18
 
 DEFAULT_SERVER_BIN = Path("/root/ocr-pegon-work/llama.cpp/build_cuda/bin/llama-server")
 FALLBACK_SERVER_BIN = Path("/root/ocr-pegon-work/llama.cpp/build/bin/llama-server")
@@ -47,7 +47,12 @@ GANDUL_SYSTEM_PROMPT = (
 )
 
 ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+ARABIC_BASE_CHAR_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A\u066E-\u06D3]")
+ARABIC_DIACRITIC_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+PAGE_MARKER_RE = re.compile(r"^\s*[-=]{2,}.*?[-=]{2,}\s*$", re.MULTILINE)
+SOFT_WRAP_RE = re.compile(r"(?<![،.؛۔:：؟!\n])\r?\n(?!\s*(?:$))")
 CLAUSE_SPLIT_RE = re.compile(r"[\r\n،.؛۔]+")
+CLAUSE_GANDUL_STRIP_RE = re.compile(r"[:：()\[\]{}﴿﴾«»]+")
 WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -350,15 +355,36 @@ def post_chat_completion(port: int, payload: dict[str, Any]) -> str:
     return str(message.get("content") or "").strip()
 
 
+def is_noisy_arabic_clause(text: str) -> bool:
+    """Reject broken calligraphy/ornament OCR fragments (e.g. trailing tatweel or isolated single letters)."""
+    if re.search(r"(?:^|\s)\S*ـ(?:\s|$)", text):
+        return True
+    tokens = text.split()
+    if not tokens:
+        return True
+    multi_letter_tokens = sum(
+        1 for tok in tokens if len(ARABIC_BASE_CHAR_RE.findall(ARABIC_DIACRITIC_RE.sub("", tok))) >= 2
+    )
+    if multi_letter_tokens < 2:
+        return True
+    single_noise = sum(
+        1 for tok in tokens if len(ARABIC_BASE_CHAR_RE.findall(ARABIC_DIACRITIC_RE.sub("", tok))) <= 1
+    )
+    return len(tokens) <= 5 and (single_noise / len(tokens)) >= 0.4
+
+
 def split_arabic_clauses(ocr_text: str, max_clauses: int) -> list[str]:
-    raw_parts = CLAUSE_SPLIT_RE.split(ocr_text)
+    normalized = PAGE_MARKER_RE.sub("\n", ocr_text)
+    normalized = SOFT_WRAP_RE.sub(" ", normalized)
+    raw_parts = CLAUSE_SPLIT_RE.split(normalized)
     cleaned: list[str] = []
     for part in raw_parts:
-        text = WHITESPACE_RE.sub(" ", part).strip(" \t-–—•·|/:;,.،؛۔()[]{}\"'")
+        sanitized = CLAUSE_GANDUL_STRIP_RE.sub(" ", part)
+        text = WHITESPACE_RE.sub(" ", sanitized).strip(" \t-–—•·|/;,.،؛۔\"'")
         if not text:
             continue
         arabic_count = len(ARABIC_SCRIPT_RE.findall(text))
-        if arabic_count < 2:
+        if arabic_count < 2 or is_noisy_arabic_clause(text):
             continue
         cleaned.append(text)
 
